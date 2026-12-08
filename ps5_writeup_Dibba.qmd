@@ -1,0 +1,555 @@
+---
+title: "Problem Set 5"
+author: "Baboucarr Dibba"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  echo: false
+---
+
+**GitHub repo:** <https://github.com/B-Dibba/ec522_ps5_dibba>
+
+## 1. Penalized Regression
+
+```{r}
+library(tidyverse)
+library(fpp3)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(fredr)
+library(pROC)
+
+#2.1. The Data
+#2.1a
+
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+dim(fm)
+
+fm_u <- fm |>
+  mutate(y_next = lead(UNRATE)) |>     # next month's change in the unemployment rate
+  filter(!is.na(y_next))
+
+X <- fm_u |> select(-date, -y_next) |> as.matrix()   # predictors: all series this month
+y <- fm_u$y_next                                     # target: next month's change
+
+train <- fm_u$date < as.Date("1979-12-01")                                     # 1960-1979
+val   <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01") # 1980-1989
+
+X_train <- X[train, ]
+y_train <- y[train]
+X_val   <- X[val, ]
+y_val   <- y[val]
+
+# 2.1b
+mean(y_train)
+mean(y_val)
+```
+
+**2.1b**
+
+**Are the means close to zero?**\
+Yes. mean(y_train) ≈ 0.0025 and mean(y_val) ≈ -0.005, so both are essentially zero.
+
+**What do they tell us about the level of unemployment?**\
+Since UNRATE has transformation code 2 (first difference), a mean near zero means the unemployment rate had no sustained upward or downward trend over either period. The tiny positive training mean suggests a very slight net rise in unemployment from 1960–1979, while the tiny negative validation mean suggests a very slight net fall from 1980–1989.
+
+```{r}
+#2.2. Choose lamda on a Validation Sample:
+
+grid <- 10^seq(2, -3, length.out = 60)
+
+fit_lasso <- glmnet(X_train, y_train, alpha = 1, lambda = grid)
+fit_ridge <- glmnet(X_train, y_train, alpha = 0, lambda = grid)
+
+validation <- bind_rows(
+  tibble(method = "Lasso", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_lasso, X_val))^2))),
+  tibble(method = "Ridge", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_ridge, X_val))^2))))
+
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() +
+  scale_x_log10() +
+  labs(title = "Validation RMSE, 1980-1989",
+       x = "lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+
+lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
+lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
+c(lasso = lam_lasso, ridge = lam_ridge)
+```
+
+**2.2**
+
+**Which λ is chosen?**
+
+- Lasso: λ ≈ **0.0126**
+
+- Ridge: λ ≈ **0.2868**
+
+**What happens at very large λ?**\
+Penalization is so heavy that all coefficients are shrunk to (near) zero, reducing the model to a constant. This introduces high bias, RMSE rises on the right side of the plot.
+
+**What happens at very small λ?**\
+Almost no regularization, so the model overfits the training data and fails to generalize to the validation sample, RMSE rises on the left side of the plot. Each extreme forecasts poorly because they represent opposite failure modes: too much bias vs. too much variance.
+
+**2.3**
+
+```{r}
+#2.3. Which Variables Does the Lasso Select?
+
+first <- fm_u$date < as.Date("1989-12-01")
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+
+kept
+nrow(kept)
+```
+
+**How many series does the lasso keep?**\
+19 out of 121.
+
+**signs of the parameters (by \|β\|), from the appendix:**
+
+The five largest predictors, **USTPU, NDMANEMP, IPMAT, HOUSTW, and** **CUSR0000SAS,** (by \|β\|) all have sensible signs. Overall, the signs are economically sensible.
+
+**Is UNRATE itself among them?**\
+**No**. UNRATE does not appear anywhere in the 19 kept series, meaning the lasso finds other labor market and output variables more informative than the own lag of unemployment for this forecasting problem.
+
+```{r}
+#2.4. The Horse Race
+
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]           # this month's change in unemployment, for the AR(1)
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)               # rows in this training sample
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
+unrate_results
+```
+
+2.4a.
+
+**Number of forecasts:** January 1990 – December 2019 = **360 forecasts** (30 years × 12 months).
+
+**Best model:** Lasso.
+
+**RMSE reduction vs. AR(1):** (0.152 − 0.136) / 0.152 ≈ **10.5%**
+
+**2.4b**
+
+```{r}
+#2.4b
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+```
+
+The DM statistic is 3.80 with a **p-value of 0.00017**, which is far below any conventional significance level. We **reject** the null of equal forecast accuracy — the lasso is statistically significantly more accurate than the AR(1) under squared error loss.
+
+**2.4c**
+
+```{r}
+#2.4c
+tibble(date = fm_u$date[origins], n_kept = n_kept) |>
+  ggplot(aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of Series Selected by Lasso Over Time",
+       x = "Date",
+       y = "Number of Series Kept") +
+  theme_minimal()
+
+```
+
+No. The lasso keeps between **\~15 and \~27** series across training samples, with notable variation over time. The count peaks sharply around **1994 to 1995**, then gradually declines toward 15 by the late 2010s, with a small uptick around **2008–2010**. This tells us the lasso's choice of predictors is **not stable**: the set of useful predictors changes meaningfully over time, so users should not assume a fixed sparse model structure holds across all economic conditions.
+
+### **2.5. Sparse vs. Dense: Housing Starts**
+
+```{r}
+#2.5. Sparse vs. Dense: Housing Starts
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>            # choose lambda on the validation sample
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+penalized_race("UNRATE")    # should match your results in 2.4
+penalized_race("HOUST")
+
+```
+
+**Ridge performs dramatically worse than both the AR(1) and lasso for HOUST** (0.102 vs. \~0.076), while lasso and AR(1) tie.
+
+**Explanation:** Housing starts in logs is highly persistent, this month's value alone is overwhelmingly the best predictor. This is a **sparse** problem (one dominant predictor), not a dense one. Ridge shrinks *all* coefficients toward zero, including the crucial own-lag coefficient, which severely distorts its forecast. The lasso, by contrast, can zero out all irrelevant predictors and keep the own-lag near its true value, essentially replicating the AR(1). Ridge worked reasonably for unemployment because unemployment forecasting is more **dense**, which is exactly the setting ridge is designed for.
+
+## 2. Peak Electricity Demand
+
+```{r}
+#3.1. The Data
+#3.1a
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+#3.1b Make a scatter plot of Peak against Temp, with a title and axis labels. Describe the relationship. Why is it shaped this way?
+# Scatter plot of Peak vs Temp
+ggplot(elec, aes(x = Temp, y = Peak)) +
+  geom_point(alpha = 0.3, size = 1) +
+  labs(title = "Daily Peak Electricity Demand vs. Maximum Temperature",
+       x = "Daily Maximum Temperature (°C)",
+       y = "Peak Half-Hourly Demand (GW)") +
+  theme_minimal()
+
+```
+
+3.1b
+
+The scatter plot reveals a U-shaped (asymmetric) relationship between daily maximum temperature and peak electricity demand:
+
+- At low temperatures (\~10–15°C): Peak demand is elevated (roughly 6–7 GW), with moderate spread. Cold days drive up electricity use for space heating.
+
+- At mild temperatures (\~20–25°C): Peak demand reaches its minimum (around 4–5 GW). These are comfortable days where neither significant heating nor cooling is needed.
+
+- At high temperatures (\>30°C): Peak demand rises sharply and dramatically, with extreme values exceeding 9–10 GW above 40°C. Hot days drive heavy air conditioning load.
+
+Why this shape? The U-shape reflects the dual drivers of electricity demand in Victoria, Australia:
+
+1.  Heating effect on the left, colder days require electrical heating
+
+2.  Cooling effect on the right, hotter days trigger widespread air conditioning use
+
+The relationship is notably asymmetric: the right side (heat-driven) is steeper and shows far greater variance than the left side (cold-driven). This is because Victoria experiences extreme heat wave events (note the cluster of outliers above 35–40°C), and air conditioning tends to be a much larger instantaneous electrical load than heating (which may also rely partly on gas). The fanning-out of points at high temperatures also suggests that other factors (humidity, wind, day of week) interact with extreme heat to produce additional variability.
+
+3.2
+
+```{r}
+#3.2. Tune Boosting on a Validation Sample
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+```
+
+**How many combinations?**\
+The grid uses depth = c(2,4,6), eta = c(0.05, 0.3), rounds = c(100, 500). That is **3 × 2 × 2 = 12 combinations**
+
+**Which combination is chosen?**\
+best \<- xgb_grid\[1, \] selects the **lowest validation RMSE**:
+
+**depth = 2, eta = 0.3, rounds = 100** (val_rmse = **0.315**)
+
+**Do deeper trees do better or worse?**\
+**Worse.** Shallower trees (depth = 2) consistently outperform deeper ones (depth = 4, 6). The worst performers are all depth = 6 (val_rmse ≈ 0.363–0.369). Deeper trees likely **overfit** the small 2012 training set.
+
+3.3a
+
+```{r}
+#3.3. The Horse Race
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+```
+
+**Comparison to total daily demand in class:**
+
+The ranking is consistent with what was found for total daily demand, ML methods (boosting, forest) outperform regression models, which outperform the naive seasonal random walk. Notably, the **quadratic regression beats linear**, confirming the non-linear U-shaped temperature relationship matters. Boosting edges out random forest, as tuned hyperparameters give it a slight advantage.
+
+3.3b
+
+```{r}
+#3.3b. Find the largest peak in the training data (2012–2013). Then, list the days in 2014 when the peak was higher than the 2012–2013 peak:
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+```
+
+**Largest training peak:** max = 8.897 GW
+
+**Explanation using tree-based forecasting:**
+
+- Forest and boosting systematically underforecast on these extreme days (all predictions \< 8.897 GW, the training maximum). This is because tree-based models cannot extrapolate, they predict by averaging leaf-node training values, so they are bounded by the range of the training data.
+
+- Quadratic regression can extrapolate via its parametric functional form, producing forecasts that actually exceed the training maximum (e.g., 10.9 GW), tracking the actuals much better on these days.
+
+**Why does this matter for a grid operator?**\
+Extreme heat wave days are precisely when under-forecasting is most dangerous, insufficient generation capacity can cause blackouts. A grid operator relying purely on tree-based models would systematically underestimate demand on the hottest days, potentially failing to dispatch enough capacity and risking grid instability or outages.
+
+**3.4. Feature Engineering: Yesterday's Temperature**
+
+```{r}
+#3.4. Feature Engineering: Yesterday’s Temperature
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+```
+
+**How much does the new feature help?**
+
+- Quadratic regression improved dramatically (RMSE: 0.337 to 0.272, a 19% reduction)
+
+- Boosting improved modestly (RMSE: 0.318 to 0.300, a 6% reduction)
+
+**Which model is now best overall?**\
+Quadratic with TempLag1 (RMSE = 0.272), it now beats boosting, which was the best model in 3.3.
+
+**What does this tell us about features vs. model complexity?**
+
+Good features \> fancy models. A simple quadratic regression with a well-engineered feature (TempLag1) outperforms a tuned gradient boosting model without it. This is a key lesson: investing in domain-driven feature engineering (here, recognising that buildings heat up over multi-day heat waves) can deliver larger accuracy gains than choosing a more sophisticated algorithm. Model complexity is no substitute for capturing the right information.
+
+## 3. Forecasting Recessions
+
+```{r}
+#Part 4 – Forecasting Recessions at Short and Long Horizons
+#4.1. The Data
+#4.1a
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+
+#4.2. The Horse Race at Horizon h
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+#4.3. Brier Scores and AUC
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+```
+
+4.3a
+
+- **Best at h = 3:** logit_unemp (Brier = 0.0819, AUC = 0.884)
+
+- **Best at h = 12:** logit_term (Brier = 0.0843, AUC = 0.815)
+
+**Does either beat the benchmark at both horizons?**\
+Yes. **logit_both** beats the benchmark Brier score at both horizons (0.0853 \< 0.0965 at h=3; 0.0861 \< 0.0924 at h=12). No single-predictor model achieves this.
+
+**Economic explanation for why the best predictor switches:**
+
+- At **h = 3**, unemployment change dominates because a rise in unemployment is a real-time, concurrent signal that the economy is already deteriorating. It reflects current labor market stress directly predictive of near-term recession.
+
+- At **h = 12**, the **term spread** dominates because an inverted yield curve captures *market expectations* of future monetary easing in response to an anticipated slowdown. It is a forward-looking, leading indicator well-suited to longer horizons. The unemployment change, by contrast, reflects current conditions that may already have reversed 12 months out.
+
+**4.3b**
+
+The random forest performs **moderately**, which beats the benchmark and logit_term at h=3 by Brier score, but is **outperformed by logit_unemp and logit_both** at both horizons on Brier, and lags behind the best logit on AUC at h=12 (0.757 vs. 0.815).
+
+**Why does the flexible ML model struggle here?**\
+Recessions are **rare events**, since 1954, there have been only \~10 recessions, meaning recession months make up roughly 10–15% of observations. With only two predictors (term and dunemp) and very few positive (recession) examples to learn from, the random forest has insufficient data to exploit its flexibility. It is prone to **overfitting on noise** in the small number of recession episodes, while a simple logit model, with its strong parametric regularization, is more stable and generalizes better in this **data-scarce, low-signal** environment.
+
+### **4.4. A Closer Look at the Short Horizon**
+
+4.4a
+
+```{r}
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+```
+
+The forecast **mostly rises once a recession is already under way**, not clearly before it. For most shaded recessions, the orange line spikes during or at the onset, not in advance. The notable exception is 2020 (COVID), where it spikes sharply but briefly. For a policymaker, this is limiting: since unemployment change is a **concurrent indicator**, the forecast rarely provides enough lead time to implement preventive policy before the recession hits.
+
+4.4b.
+
+```{r}
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+```
+
+The ROC curve lies well above the diagonal, confirming good discriminatory ability (consistent with AUC = 0.884).
+
+Forecasts are **too high** in the lowest and highest bins, and **too low** in the middle-high bin (0.2–0.4), where the model underestimates recession risk in moderately stressed periods.
+
+4.4c.
+
+```{r}
+#4.4c
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+```
+
+- **TPR = 0.491**: When a recession actually occurs within three months, the rule correctly triggers a production cutback **49.1%** of the time, the manufacturer catches roughly half of all recessions.
+
+- **FPR = 0.0582**: When no recession occurs, the rule still falsely triggers a cutback **5.8%** of the time, a costly but infrequent false alarm.
+
+If a missed recession is much more costly than a false alarm, the manufacturer should lower the 25% threshold. A lower threshold flags recession risk more aggressively, raising the TPR (fewer missed recessions) at the cost of a higher FPR (more unnecessary cutbacks), a worthwhile trade-off when the downside of being caught unprepared is severe.
+
+## 4. Reflection
+
+Across this problem set, machine learning methods had a mixed record. The **lasso** outperformed the AR(1) for unemployment forecasting, which is a high-dimensional problem with 121 predictors where variable selection pays off, and **boosting** beat the regression models for peak electricity demand, where the U-shaped nonlinear relationship between temperature and demand gave tree-based methods room to shine. In contrast, **simpler models won** in the two remaining horse races: a plain logit (either term spread or unemployment change) beat the random forest for recession forecasting at both horizons, and the AR(1) essentially matched the lasso for housing starts, where one dominant lag makes the problem sparse and ridge's shrinkage of all coefficients actually hurts. Notably, adding a single well-engineered feature (\`TempLag1\`) to a quadratic regression was enough to overtake tuned boosting for electricity demand, reinforcing the principle from lecture that features often matter more than model complexity. Taken together, these results suggest machine learning is worth the extra effort when the problem combines **many observations, rich predictors, and genuinely nonlinear or interactive effects.**
+
+```{r}
+```
